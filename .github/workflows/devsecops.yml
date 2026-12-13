@@ -211,7 +211,6 @@ jobs:
             java-21-amazon-corretto-devel \
             docker \
             git \
-            curl \
             wget \
             unzip \
             tar \
