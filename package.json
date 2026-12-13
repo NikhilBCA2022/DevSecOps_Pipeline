@@ -1,0 +1,21 @@
+{
+  "name": "shopsphere",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ShopSphere: e-commerce demo with three Node.js microservices and a React frontend",
+  "scripts": {
+    "setup:env": "bash scripts/setup-env.sh",
+    "install:all": "npm --prefix services/user-service install && npm --prefix services/product-service install && npm --prefix services/order-service install && npm --prefix frontend install && npm --prefix e2e install",
+    "db:up": "docker compose up -d postgres",
+    "db:migrate": "npm --prefix services/user-service run db:deploy && npm --prefix services/product-service run db:deploy && npm --prefix services/order-service run db:deploy",
+    "db:seed": "npm --prefix services/user-service run db:seed && npm --prefix services/product-service run db:seed",
+    "dev": "concurrently -n user,product,order,web -c blue,green,yellow,magenta \"npm --prefix services/user-service run dev\" \"npm --prefix services/product-service run dev\" \"npm --prefix services/order-service run dev\" \"npm --prefix frontend run dev\"",
+    "test": "npm run test:unit && npm run test:integration",
+    "test:unit": "npm --prefix services/user-service test && npm --prefix services/product-service test && npm --prefix services/order-service test",
+    "test:integration": "npm --prefix services/user-service run test:integration && npm --prefix services/product-service run test:integration && npm --prefix services/order-service run test:integration",
+    "test:e2e": "npm --prefix e2e test"
+  },
+  "devDependencies": {
+    "concurrently": "^9.0.0"
+  }
+}

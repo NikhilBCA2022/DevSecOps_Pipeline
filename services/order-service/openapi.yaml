@@ -1,0 +1,98 @@
+openapi: 3.0.3
+info:
+  title: ShopSphere Order Service
+  version: 1.0.0
+  description: Shopping cart, checkout with a MOCK payment gateway, and order management. All endpoints require a Bearer JWT issued by the User Service.
+servers:
+  - url: http://localhost:4003
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
+  schemas:
+    Cart:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              productId: { type: string, format: uuid }
+              name: { type: string }
+              unitPriceCents: { type: integer }
+              quantity: { type: integer }
+              stock: { type: integer }
+              unavailable: { type: boolean }
+              lineTotalCents: { type: integer }
+        totalCents: { type: integer }
+        itemCount: { type: integer }
+    Checkout:
+      type: object
+      required: [cardholderName, cardNumber, expiry, cvv]
+      properties:
+        cardholderName: { type: string }
+        cardNumber: { type: string, description: '16 digits. 4242424242424242 succeeds; 4000000000000002 is declined; 4000000000009995 is insufficient funds.' }
+        expiry: { type: string, example: 12/39 }
+        cvv: { type: string }
+    Order:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        userId: { type: string, format: uuid }
+        status: { type: string, enum: [PENDING, PAID, PAYMENT_FAILED, CANCELLED] }
+        totalCents: { type: integer }
+        items: { type: array, items: { type: object } }
+        payments: { type: array, items: { type: object } }
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get: { security: [], summary: Liveness check, responses: { '200': { description: OK } } }
+  /api/cart:
+    get: { summary: Get my cart, responses: { '200': { description: OK }, '401': { description: Unauthenticated }, '503': { description: Product service unavailable } } }
+    delete: { summary: Empty my cart, responses: { '200': { description: OK } } }
+  /api/cart/items:
+    post:
+      summary: Add a product (quantities merge; max 10 per product)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [productId, quantity]
+              properties:
+                productId: { type: string, format: uuid }
+                quantity: { type: integer, minimum: 1, maximum: 10 }
+      responses: { '201': { description: Updated cart }, '400': { description: Validation failed or over per-product limit }, '404': { description: Product not found }, '409': { description: Insufficient stock } }
+  /api/cart/items/{productId}:
+    parameters:
+      - { name: productId, in: path, required: true, schema: { type: string, format: uuid } }
+    patch:
+      summary: Set quantity
+      responses: { '200': { description: Updated cart }, '404': { description: Item not in cart }, '409': { description: Insufficient stock } }
+    delete:
+      summary: Remove a product
+      responses: { '200': { description: Updated cart } }
+  /api/orders/checkout:
+    post:
+      summary: Pay for the cart (mock payment)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Checkout' } } } }
+      responses:
+        '201': { description: Order PAID }
+        '400': { description: Validation failed or cart empty }
+        '402': { description: 'Payment failed; order is PAYMENT_FAILED, stock released, cart kept' }
+        '409': { description: Insufficient stock or product unavailable }
+        '503': { description: Product service unavailable }
+  /api/orders:
+    get: { summary: My orders, responses: { '200': { description: OK } } }
+  /api/orders/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    get: { summary: One of my orders (admins may read any), responses: { '200': { description: OK }, '404': { description: Not found or not yours } } }
+  /api/orders/{id}/cancel:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    post: { summary: Cancel a PENDING or PAID order and return its stock, responses: { '200': { description: Cancelled }, '404': { description: Not found }, '409': { description: Not cancellable } } }
+  /api/admin/orders:
+    get: { summary: All orders (admin), responses: { '200': { description: OK }, '403': { description: Not an admin } } }

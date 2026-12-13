@@ -1,0 +1,125 @@
+name: ShopSphere DevSecOps Pipeline
+
+on:
+  push:
+    branches:
+      - master
+      - main
+
+  pull_request:
+    branches:
+      - master
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  # JOB 1: Detect exposed credentials
+  gitleaks:
+    name: Gitleaks - Secret Detection
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Scan for secrets
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # JOB 2: Scan Docker and Compose configurations
+  checkov:
+    name: Checkov - Configuration Security
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+
+      - name: Install Checkov
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install checkov
+
+      - name: Scan Docker Compose
+        run: |
+          checkov -f docker-compose.yml --framework docker_compose
+
+      - name: Scan Dockerfiles
+        run: |
+          for file in frontend/Dockerfile services/*/Dockerfile; do
+            echo "Scanning $file"
+            checkov -f "$file" --framework dockerfile
+          done
+
+  # JOB 3: Scan project dependencies, secrets and configurations
+  trivy-filesystem:
+    name: Trivy - Filesystem Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Scan filesystem
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+  # JOB 4: Build and scan Docker images
+  trivy-images:
+    name: Trivy - Container Image Scan
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: user-service
+            context: services/user-service
+
+          - name: product-service
+            context: services/product-service
+
+          - name: order-service
+            context: services/order-service
+
+          - name: frontend
+            context: frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            -t shopsphere-${{ matrix.name }}:${{ github.sha }} \
+            ${{ matrix.context }}
+
+      - name: Scan Docker image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: shopsphere-${{ matrix.name }}:${{ github.sha }}
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
