@@ -16,16 +16,15 @@ env:
 
 jobs:
   devsecops:
-
     name: Ephemeral EC2 DevSecOps Execution
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
     steps:
 
-      # -----------------------------------------------
+      # ================================================
       # 1. AWS AUTHENTICATION
-      # -----------------------------------------------
+      # ================================================
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -36,13 +35,14 @@ jobs:
       - name: Verify AWS identity
         run: aws sts get-caller-identity
 
-      # -----------------------------------------------
+      # ================================================
       # 2. LAUNCH EC2 THROUGH LAMBDA
-      # -----------------------------------------------
+      # ================================================
 
       - name: Launch ephemeral EC2
         id: launch
         run: |
+          set -euo pipefail
 
           aws lambda invoke \
             --function-name "$LAMBDA_FUNCTION" \
@@ -55,11 +55,16 @@ jobs:
           import os
           import sys
 
-          response = json.load(open("lambda-response.json"))
+          with open("lambda-response.json") as f:
+              response = json.load(f)
 
           if "FunctionError" in response:
               print(response)
               sys.exit("Lambda execution failed")
+
+          if response.get("statusCode", 200) >= 400:
+              print(response)
+              sys.exit("Lambda returned an error")
 
           body = response.get("body", response)
 
@@ -75,17 +80,18 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"instance_id={instance_id}\n")
 
-          print("Launched:", instance_id)
+          print("EC2 launched:", instance_id)
           PY
 
-      # -----------------------------------------------
+      # ================================================
       # 3. WAIT FOR EC2 AND SSM
-      # -----------------------------------------------
+      # ================================================
 
       - name: Wait for EC2 and SSM
         env:
           INSTANCE_ID: ${{ steps.launch.outputs.instance_id }}
         run: |
+          set -euo pipefail
 
           aws ec2 wait instance-running \
             --instance-ids "$INSTANCE_ID"
@@ -95,29 +101,31 @@ jobs:
             STATUS=$(aws ssm describe-instance-information \
               --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
               --query "InstanceInformationList[0].PingStatus" \
-              --output text)
+              --output text 2>/dev/null || true)
 
             echo "SSM status: $STATUS"
 
             if [ "$STATUS" = "Online" ]; then
+              echo "EC2 is ready for SSM commands."
               exit 0
             fi
 
             sleep 10
           done
 
-          echo "EC2 failed to become SSM Online"
+          echo "EC2 failed to become SSM Online."
           exit 1
 
-      # -----------------------------------------------
-      # 4. CREATE TEMPORARY REPOSITORY TOKEN
-      # -----------------------------------------------
+      # ================================================
+      # 4. CREATE TEMPORARY GITHUB TOKEN
+      # ================================================
 
       - name: Store temporary GitHub token
         id: token
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
 
           PARAMETER_NAME="/shopsphere/ci/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
@@ -129,12 +137,15 @@ jobs:
 
           echo "parameter_name=$PARAMETER_NAME" >> "$GITHUB_OUTPUT"
 
-      # -----------------------------------------------
-      # 5. PREPARE REMOTE SCRIPT
-      # -----------------------------------------------
+          echo "Temporary repository token stored securely."
+
+      # ================================================
+      # 5. CREATE REMOTE EXECUTION SCRIPT
+      # ================================================
 
       - name: Prepare remote execution script
         run: |
+          set -euo pipefail
 
           mkdir -p pipeline
 
@@ -144,26 +155,39 @@ jobs:
           set -Eeuo pipefail
 
           export AWS_DEFAULT_REGION=ap-south-1
+          export CI=true
 
           WORKDIR="/opt/shopsphere"
           REPORT_DIR="/opt/shopsphere-reports"
 
           mkdir -p "$WORKDIR" "$REPORT_DIR"
 
-          # Upload reports even when the remote script fails.
+          # ------------------------------------------
+          # REPORT UPLOAD ON EXIT
+          # ------------------------------------------
 
           upload_reports() {
               RESULT=$?
 
+              trap - EXIT
               set +e
 
-              echo "Uploading reports to S3..."
+              echo "=================================="
+              echo "Uploading reports to S3"
+              echo "=================================="
 
-              aws s3 sync "$REPORT_DIR" \
+              aws s3 sync \
+                "$REPORT_DIR" \
                 "s3://${S3_BUCKET}/${REPORT_PREFIX}/" \
                 --only-show-errors
 
-              echo "Report upload completed."
+              UPLOAD_STATUS=$?
+
+              if [ "$UPLOAD_STATUS" -ne 0 ] && [ "$RESULT" -eq 0 ]; then
+                  RESULT=$UPLOAD_STATUS
+              fi
+
+              echo "Report upload exit status: $UPLOAD_STATUS"
 
               exit "$RESULT"
           }
@@ -171,6 +195,9 @@ jobs:
           trap upload_reports EXIT
 
           cd "$WORKDIR"
+
+          TEST_FAILURE=0
+          SECURITY_FAILURE=0
 
           # ------------------------------------------
           # SYSTEM DEPENDENCIES
@@ -192,11 +219,17 @@ jobs:
             jq \
             python3 \
             python3-pip \
-            openssl
+            python3-devel \
+            openssl \
+            awscli-2
+
+          aws --version
 
           # ------------------------------------------
           # NODE.JS 20
           # ------------------------------------------
+
+          echo "Installing Node.js 20..."
 
           curl -fsSL \
             https://rpm.nodesource.com/pub_20.x/nodistro/nodesource-release-nodistro-1.noarch.rpm \
@@ -210,10 +243,10 @@ jobs:
           # DOCKER
           # ------------------------------------------
 
+          echo "Starting Docker..."
+
           systemctl enable docker
           systemctl start docker
-
-          # Install Docker Compose plugin.
 
           mkdir -p /usr/local/lib/docker/cli-plugins
 
@@ -230,6 +263,8 @@ jobs:
           # TRIVY
           # ------------------------------------------
 
+          echo "Installing Trivy..."
+
           cat > /etc/yum.repos.d/trivy.repo <<'EOF'
           [trivy]
           name=Trivy repository
@@ -244,6 +279,8 @@ jobs:
           # ------------------------------------------
           # GITLEAKS
           # ------------------------------------------
+
+          echo "Installing Gitleaks..."
 
           GITLEAKS_VERSION=$(curl -fsSL \
             https://api.github.com/repos/gitleaks/gitleaks/releases/latest \
@@ -260,6 +297,8 @@ jobs:
           # ------------------------------------------
           # CHECKOV
           # ------------------------------------------
+
+          echo "Installing Checkov..."
 
           python3 -m venv /opt/checkov-venv
 
@@ -284,6 +323,8 @@ jobs:
           # ------------------------------------------
           # GET TEMPORARY GITHUB TOKEN
           # ------------------------------------------
+
+          echo "Retrieving temporary GitHub token..."
 
           GH_TOKEN=$(aws ssm get-parameter \
             --name "$PARAMETER_NAME" \
@@ -311,6 +352,8 @@ jobs:
           # CLONE PRIVATE REPOSITORY
           # ------------------------------------------
 
+          echo "Cloning ShopSphere repository..."
+
           git clone \
             "https://github.com/NikhilBCA2022/DevSecOps_Pipeline.git" \
             source
@@ -323,8 +366,10 @@ jobs:
           cd "$WORKDIR/source"
 
           # ------------------------------------------
-          # SONARQUBE CONFIGURATION
+          # SONARQUBE HOST CONFIGURATION
           # ------------------------------------------
+
+          echo "Configuring Linux for SonarQube..."
 
           sysctl -w vm.max_map_count=524288
           sysctl -w fs.file-max=131072
@@ -336,6 +381,9 @@ jobs:
           fs.file-max=131072
           EOF
 
+          ulimit -n 131072
+          ulimit -u 8192
+
           # ------------------------------------------
           # START SONARQUBE
           # ------------------------------------------
@@ -344,8 +392,10 @@ jobs:
 
           docker run -d \
             --name shopsphere-sonarqube \
-            --restart unless-stopped \
             --memory=5g \
+            --memory-swap=5g \
+            --ulimit nofile=131072:131072 \
+            --ulimit nproc=8192:8192 \
             -p 9000:9000 \
             sonarqube:community
 
@@ -357,7 +407,7 @@ jobs:
               http://localhost:9000/api/system/status \
               | jq -r '.status // empty' || true)
 
-            echo "SonarQube: $SONAR_STATUS"
+            echo "SonarQube status: $SONAR_STATUS"
 
             if [ "$SONAR_STATUS" = "UP" ]; then
               break
@@ -367,12 +417,13 @@ jobs:
           done
 
           if [ "$SONAR_STATUS" != "UP" ]; then
+            echo "SonarQube failed to start."
             docker logs shopsphere-sonarqube
             exit 1
           fi
 
           # ------------------------------------------
-          # SONARQUBE TOKEN
+          # SONARQUBE ADMIN PASSWORD
           # ------------------------------------------
 
           SONAR_ADMIN_PASSWORD=$(openssl rand -hex 24)
@@ -384,6 +435,10 @@ jobs:
             --data-urlencode "password=${SONAR_ADMIN_PASSWORD}" \
             http://localhost:9000/api/users/change_password
 
+          # ------------------------------------------
+          # GENERATE SONARQUBE TOKEN
+          # ------------------------------------------
+
           SONAR_TOKEN=$(curl -fsS \
             -u "admin:${SONAR_ADMIN_PASSWORD}" \
             -X POST \
@@ -392,6 +447,7 @@ jobs:
             | jq -r '.token')
 
           if [ -z "$SONAR_TOKEN" ] || [ "$SONAR_TOKEN" = "null" ]; then
+            echo "SonarQube token generation failed."
             exit 1
           fi
 
@@ -401,23 +457,35 @@ jobs:
 
           mkdir -p "$REPORT_DIR/tests"
 
-          TEST_FAILURE=0
+          echo "Searching for Node.js packages..."
 
           while IFS= read -r -d '' PACKAGE; do
 
             DIR=$(dirname "$PACKAGE")
 
+            echo "=================================="
             echo "Processing: $DIR"
+            echo "=================================="
 
             cd "$DIR"
 
+            LOG_NAME=$(echo "$DIR" | tr '/.' '__')
+
             if [ -f package-lock.json ]; then
 
-              npm ci
+              if ! npm ci 2>&1 | tee "$REPORT_DIR/tests/${LOG_NAME}-install.log"; then
+                TEST_FAILURE=1
+                cd "$WORKDIR/source"
+                continue
+              fi
 
             else
 
-              npm install
+              if ! npm install 2>&1 | tee "$REPORT_DIR/tests/${LOG_NAME}-install.log"; then
+                TEST_FAILURE=1
+                cd "$WORKDIR/source"
+                continue
+              fi
 
             fi
 
@@ -430,13 +498,17 @@ jobs:
 
               echo "Executing tests in $DIR"
 
-              npm test \
-                2>&1 | tee "$REPORT_DIR/tests/$(echo "$DIR" | tr '/' '_').log" \
-                || TEST_FAILURE=1
+              if ! npm test \
+                2>&1 | tee "$REPORT_DIR/tests/${LOG_NAME}-test.log"; then
+
+                echo "Tests failed in $DIR"
+                TEST_FAILURE=1
+
+              fi
 
             else
 
-              echo "No test script in $DIR"
+              echo "No test script found in $DIR"
 
             fi
 
@@ -451,44 +523,55 @@ jobs:
           )
 
           # ------------------------------------------
-          # GITLEAKS
+          # GITLEAKS SECURITY SCAN
           # ------------------------------------------
 
           echo "Running Gitleaks..."
 
-          gitleaks git . \
+          if ! gitleaks git . \
             --report-format json \
             --report-path "$REPORT_DIR/gitleaks.json" \
-            --exit-code 1 \
-            || echo "Gitleaks detected findings or encountered an error."
+            --exit-code 1; then
+
+            echo "Gitleaks reported findings or encountered an error."
+            SECURITY_FAILURE=1
+
+          fi
 
           # ------------------------------------------
-          # CHECKOV
+          # CHECKOV SECURITY SCAN
           # ------------------------------------------
 
           echo "Running Checkov..."
 
           checkov \
             -d . \
-            --framework dockerfile,docker_compose \
+            --framework terraform dockerfile docker_compose \
             --output json \
             --output-file-path "$REPORT_DIR/checkov.json" \
             --soft-fail
 
           # ------------------------------------------
-          # TRIVY FILESYSTEM
+          # TRIVY FILESYSTEM SCAN
           # ------------------------------------------
 
           echo "Running Trivy filesystem scan..."
 
-          trivy fs \
+          if ! trivy fs \
             --scanners vuln,misconfig,secret \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
             --format json \
             --output "$REPORT_DIR/trivy-fs.json" \
-            .
+            .; then
+
+            echo "Trivy filesystem scan reported findings or an error."
+            SECURITY_FAILURE=1
+
+          fi
 
           # ------------------------------------------
-          # SONARQUBE ANALYSIS
+          # SONARQUBE CODE ANALYSIS
           # ------------------------------------------
 
           echo "Running SonarQube analysis..."
@@ -498,11 +581,69 @@ jobs:
             -e SONAR_HOST_URL=http://localhost:9000 \
             -e SONAR_TOKEN="$SONAR_TOKEN" \
             -v "$PWD:/usr/src" \
+            -w /usr/src \
             sonarsource/sonar-scanner-cli:latest \
             -Dsonar.projectKey=ShopSphere \
             -Dsonar.projectName=ShopSphere \
-            -Dsonar.sources=frontend,services \
-            -Dsonar.exclusions=**/node_modules/**,**/dist/**,**/coverage/**
+            -Dsonar.sources=. \
+            -Dsonar.exclusions=**/node_modules/**,**/dist/**,**/coverage/**,**/.git/**,**/.scannerwork/**
+
+          # ------------------------------------------
+          # WAIT FOR SONARQUBE ANALYSIS
+          # ------------------------------------------
+
+          echo "Waiting for SonarQube analysis..."
+
+          TASK_FILE="$WORKDIR/source/.scannerwork/report-task.txt"
+
+          if [ -f "$TASK_FILE" ]; then
+
+            CE_TASK_URL=$(awk -F= '$1=="ceTaskUrl"{print $2}' "$TASK_FILE")
+
+            TASK_STATUS="PENDING"
+
+            for attempt in $(seq 1 30); do
+
+              TASK_JSON=$(curl -fsS \
+                -u "${SONAR_TOKEN}:" \
+                "$CE_TASK_URL")
+
+              TASK_STATUS=$(echo "$TASK_JSON" | jq -r '.task.status')
+
+              echo "SonarQube task: $TASK_STATUS"
+
+              if [ "$TASK_STATUS" = "SUCCESS" ]; then
+                break
+              fi
+
+              if [ "$TASK_STATUS" = "FAILED" ] || [ "$TASK_STATUS" = "CANCELED" ]; then
+                break
+              fi
+
+              sleep 10
+
+            done
+
+            if [ "$TASK_STATUS" != "SUCCESS" ]; then
+              echo "SonarQube analysis did not complete successfully."
+              SECURITY_FAILURE=1
+            fi
+
+          fi
+
+          # ------------------------------------------
+          # EXPORT SONARQUBE REPORTS
+          # ------------------------------------------
+
+          curl -fsS \
+            -u "${SONAR_TOKEN}:" \
+            "http://localhost:9000/api/issues/search?componentKeys=ShopSphere&ps=500" \
+            > "$REPORT_DIR/sonar-issues.json"
+
+          curl -fsS \
+            -u "${SONAR_TOKEN}:" \
+            "http://localhost:9000/api/qualitygates/project_status?projectKey=ShopSphere" \
+            > "$REPORT_DIR/sonar-quality-gate.json"
 
           unset SONAR_TOKEN
           unset SONAR_ADMIN_PASSWORD
@@ -511,17 +652,43 @@ jobs:
           # DOCKER COMPOSE BUILD
           # ------------------------------------------
 
+          echo "Searching for Docker Compose file..."
+
+          COMPOSE_FILE=""
+
+          for candidate in \
+            compose.yaml \
+            compose.yml \
+            docker-compose.yaml \
+            docker-compose.yml; do
+
+            if [ -f "$candidate" ]; then
+              COMPOSE_FILE="$candidate"
+              break
+            fi
+
+          done
+
+          if [ -z "$COMPOSE_FILE" ]; then
+            echo "No root-level Docker Compose file found."
+            exit 1
+          fi
+
+          echo "Using Compose file: $COMPOSE_FILE"
+
           echo "Building Docker images..."
 
-          docker compose build
+          docker compose -f "$COMPOSE_FILE" build
 
-          docker compose config --images \
+          docker compose -f "$COMPOSE_FILE" config --images \
             | sort -u \
             > "$REPORT_DIR/docker-images.txt"
 
           # ------------------------------------------
-          # TRIVY IMAGE SCANS
+          # TRIVY DOCKER IMAGE SCANS
           # ------------------------------------------
+
+          echo "Running Trivy image scans..."
 
           while IFS= read -r IMAGE; do
 
@@ -531,10 +698,18 @@ jobs:
 
             echo "Scanning image: $IMAGE"
 
-            trivy image \
+            if ! trivy image \
+              --scanners vuln \
+              --severity HIGH,CRITICAL \
+              --exit-code 1 \
               --format json \
               --output "$REPORT_DIR/trivy-image-${SAFE_NAME}.json" \
-              "$IMAGE"
+              "$IMAGE"; then
+
+              echo "Image scan reported findings or an error: $IMAGE"
+              SECURITY_FAILURE=1
+
+            fi
 
           done < "$REPORT_DIR/docker-images.txt"
 
@@ -545,41 +720,55 @@ jobs:
           {
             echo "ShopSphere DevSecOps Pipeline"
             echo "============================="
+            echo "Execution date: $(date -u)"
+            echo ""
+            echo "Tool versions:"
             java -version 2>&1
             node --version
+            npm --version
             docker --version
             trivy --version
             gitleaks version
             checkov --version
+            echo ""
             echo "SonarQube: UP"
-            echo "Application test failure status: $TEST_FAILURE"
+            echo "Application test failure: $TEST_FAILURE"
+            echo "Security failure: $SECURITY_FAILURE"
           } > "$REPORT_DIR/summary.txt"
 
-          if [ "$TEST_FAILURE" -ne 0 ]; then
+          echo "=================================="
+          echo "PIPELINE RESULT"
+          echo "=================================="
+
+          if [ "$TEST_FAILURE" -ne 0 ] || [ "$SECURITY_FAILURE" -ne 0 ]; then
+            echo "Pipeline completed with failures."
             exit 1
           fi
 
-          echo "Remote pipeline completed successfully."
+          echo "All pipeline stages completed successfully."
 
           REMOTE
 
-      # -----------------------------------------------
+          chmod +x pipeline/remote-pipeline.sh
+
+      # ================================================
       # 6. UPLOAD SCRIPT TO S3
-      # -----------------------------------------------
+      # ================================================
 
       - name: Upload execution script
         run: |
+          set -euo pipefail
 
           SCRIPT_KEY="shopsphere/scripts/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/remote-pipeline.sh"
 
           aws s3 cp pipeline/remote-pipeline.sh \
             "s3://${S3_BUCKET}/${SCRIPT_KEY}"
 
-          echo "script_key=$SCRIPT_KEY" >> "$GITHUB_ENV"
+          echo "SCRIPT_KEY=$SCRIPT_KEY" >> "$GITHUB_ENV"
 
-      # -----------------------------------------------
+      # ================================================
       # 7. EXECUTE SCRIPT THROUGH SSM
-      # -----------------------------------------------
+      # ================================================
 
       - name: Execute DevSecOps pipeline on EC2
         id: execute
@@ -587,10 +776,11 @@ jobs:
           INSTANCE_ID: ${{ steps.launch.outputs.instance_id }}
           PARAMETER_NAME: ${{ steps.token.outputs.parameter_name }}
         run: |
+          set -euo pipefail
 
           REPORT_PREFIX="shopsphere/reports/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
-          COMMAND="aws s3 cp s3://${S3_BUCKET}/${script_key} /tmp/remote-pipeline.sh && chmod +x /tmp/remote-pipeline.sh && export PARAMETER_NAME='${PARAMETER_NAME}' S3_BUCKET='${S3_BUCKET}' REPORT_PREFIX='${REPORT_PREFIX}' && bash /tmp/remote-pipeline.sh"
+          COMMAND="aws s3 cp s3://${S3_BUCKET}/${SCRIPT_KEY} /tmp/remote-pipeline.sh && chmod +x /tmp/remote-pipeline.sh && export PARAMETER_NAME='${PARAMETER_NAME}' S3_BUCKET='${S3_BUCKET}' REPORT_PREFIX='${REPORT_PREFIX}' && bash /tmp/remote-pipeline.sh"
 
           jq -n --arg command "$COMMAND" \
             '{commands:[$command]}' > ssm-parameters.json
@@ -621,7 +811,7 @@ jobs:
             echo "Remote status: $STATUS"
 
             case "$STATUS" in
-              Success|Failed|Cancelled|TimedOut)
+              Success|Failed|Cancelled|TimedOut|DeliveryTimedOut|ExecutionTimedOut|Undeliverable|Terminated)
                 break
                 ;;
             esac
@@ -633,29 +823,29 @@ jobs:
             --command-id "$COMMAND_ID" \
             --instance-id "$INSTANCE_ID" \
             --query StandardOutputContent \
-            --output text > remote-output.log
+            --output text > remote-output.log || true
 
           aws ssm get-command-invocation \
             --command-id "$COMMAND_ID" \
             --instance-id "$INSTANCE_ID" \
             --query StandardErrorContent \
-            --output text > remote-error.log
+            --output text > remote-error.log || true
 
           cat remote-output.log
           cat remote-error.log
 
           if [ "$STATUS" != "Success" ]; then
+            echo "Remote pipeline failed: $STATUS"
             exit 1
           fi
 
-      # -----------------------------------------------
+      # ================================================
       # 8. DOWNLOAD REPORTS
-      # -----------------------------------------------
+      # ================================================
 
       - name: Download security reports
         if: always()
         run: |
-
           REPORT_PREFIX="shopsphere/reports/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
           mkdir -p reports
@@ -666,11 +856,12 @@ jobs:
             --only-show-errors || true
 
           echo "Available reports:"
+
           find reports -type f || true
 
-      # -----------------------------------------------
+      # ================================================
       # 9. UPLOAD GITHUB ARTIFACTS
-      # -----------------------------------------------
+      # ================================================
 
       - name: Upload DevSecOps reports
         if: always()
@@ -685,9 +876,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      # -----------------------------------------------
+      # ================================================
       # 10. CLEANUP
-      # -----------------------------------------------
+      # ================================================
 
       - name: Terminate EC2 and remove temporary files
         if: always()
@@ -695,24 +886,33 @@ jobs:
           INSTANCE_ID: ${{ steps.launch.outputs.instance_id }}
           PARAMETER_NAME: ${{ steps.token.outputs.parameter_name }}
         run: |
+          set +e
 
-          echo "Starting cleanup..."
+          echo "=================================="
+          echo "STARTING CLEANUP"
+          echo "=================================="
 
           if [ -n "$PARAMETER_NAME" ]; then
+
+            echo "Deleting temporary GitHub token..."
+
             aws ssm delete-parameter \
-              --name "$PARAMETER_NAME" || true
+              --name "$PARAMETER_NAME"
+
           fi
 
           if [ -n "$INSTANCE_ID" ]; then
 
-            echo "Terminating $INSTANCE_ID"
+            echo "Terminating EC2: $INSTANCE_ID"
 
             aws ec2 terminate-instances \
-              --instance-ids "$INSTANCE_ID" || true
+              --instance-ids "$INSTANCE_ID"
+
+            echo "Waiting for EC2 termination..."
 
             aws ec2 wait instance-terminated \
-              --instance-ids "$INSTANCE_ID" || true
+              --instance-ids "$INSTANCE_ID"
 
           fi
 
-          echo "Cleanup finished."
+          echo "Cleanup step completed."
