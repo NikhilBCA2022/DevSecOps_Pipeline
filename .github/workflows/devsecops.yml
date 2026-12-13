@@ -140,7 +140,7 @@ jobs:
           echo "Temporary repository token stored securely."
 
       # ================================================
-      # 5. CREATE REMOTE EXECUTION SCRIPT
+      # 5. PREPARE REMOTE EXECUTION SCRIPT
       # ================================================
 
       - name: Prepare remote execution script
@@ -162,9 +162,19 @@ jobs:
 
           mkdir -p "$WORKDIR" "$REPORT_DIR"
 
-          # ------------------------------------------
-          # REPORT UPLOAD ON EXIT
-          # ------------------------------------------
+          # ==========================================
+          # REPORT INITIALIZATION
+          # ==========================================
+
+          touch "$REPORT_DIR/pipeline-started.txt"
+
+          echo "ShopSphere pipeline started: $(date -u)" \
+            > "$REPORT_DIR/pipeline-started.txt"
+
+          exec > >(tee -a "$REPORT_DIR/remote-pipeline.log") 2>&1
+
+          TEST_FAILURE=0
+          SECURITY_FAILURE=0
 
           upload_reports() {
               RESULT=$?
@@ -173,21 +183,30 @@ jobs:
               set +e
 
               echo "=================================="
-              echo "Uploading reports to S3"
+              echo "REMOTE PIPELINE EXIT"
+              echo "Exit code: $RESULT"
               echo "=================================="
 
+              echo "Remote pipeline exit code: $RESULT" \
+                > "$REPORT_DIR/pipeline-status.txt"
+
+              echo "Report files before upload:"
+              find "$REPORT_DIR" -type f -print || true
+
+              echo "Uploading reports to S3..."
+
               aws s3 sync \
-                "$REPORT_DIR" \
+                "$REPORT_DIR/" \
                 "s3://${S3_BUCKET}/${REPORT_PREFIX}/" \
                 --only-show-errors
 
               UPLOAD_STATUS=$?
 
+              echo "Report upload exit status: $UPLOAD_STATUS"
+
               if [ "$UPLOAD_STATUS" -ne 0 ] && [ "$RESULT" -eq 0 ]; then
                   RESULT=$UPLOAD_STATUS
               fi
-
-              echo "Report upload exit status: $UPLOAD_STATUS"
 
               exit "$RESULT"
           }
@@ -196,12 +215,9 @@ jobs:
 
           cd "$WORKDIR"
 
-          TEST_FAILURE=0
-          SECURITY_FAILURE=0
-
-          # ------------------------------------------
+          # ==========================================
           # SYSTEM DEPENDENCIES
-          # ------------------------------------------
+          # ==========================================
 
           echo "Installing system dependencies..."
 
@@ -224,23 +240,25 @@ jobs:
 
           aws --version
 
-          # ------------------------------------------
-          # NODE.JS 20
-          # ------------------------------------------
+          # ==========================================
+          # NODE.JS 20 - AMAZON LINUX 2023
+          # ==========================================
 
-          echo "Installing Node.js 20..."
+          echo "Installing Node.js 20 from AL2023 repositories..."
 
-          curl -fsSL \
-            https://rpm.nodesource.com/pub_20.x/nodistro/nodesource-release-nodistro-1.noarch.rpm \
-            -o /tmp/nodesource.rpm
+          dnf install -y nodejs20 nodejs20-npm
 
-          dnf install -y /tmp/nodesource.rpm
+          alternatives --auto node || true
+          alternatives --auto npm || true
 
-          dnf install -y nodejs
+          echo "Node.js versions:"
 
-          # ------------------------------------------
+          node-20 --version
+          npm-20 --version
+
+          # ==========================================
           # DOCKER
-          # ------------------------------------------
+          # ==========================================
 
           echo "Starting Docker..."
 
@@ -258,9 +276,9 @@ jobs:
           docker version
           docker compose version
 
-          # ------------------------------------------
+          # ==========================================
           # TRIVY
-          # ------------------------------------------
+          # ==========================================
 
           echo "Installing Trivy..."
 
@@ -275,15 +293,20 @@ jobs:
 
           dnf install -y trivy
 
-          # ------------------------------------------
+          # ==========================================
           # GITLEAKS
-          # ------------------------------------------
+          # ==========================================
 
           echo "Installing Gitleaks..."
 
           GITLEAKS_VERSION=$(curl -fsSL \
             https://api.github.com/repos/gitleaks/gitleaks/releases/latest \
             | jq -r '.tag_name' | sed 's/^v//')
+
+          if [ -z "$GITLEAKS_VERSION" ] || [ "$GITLEAKS_VERSION" = "null" ]; then
+            echo "Unable to determine Gitleaks version."
+            exit 1
+          fi
 
           curl -fsSL \
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
@@ -293,9 +316,9 @@ jobs:
 
           install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
 
-          # ------------------------------------------
+          # ==========================================
           # CHECKOV
-          # ------------------------------------------
+          # ==========================================
 
           echo "Installing Checkov..."
 
@@ -306,22 +329,22 @@ jobs:
 
           ln -sf /opt/checkov-venv/bin/checkov /usr/local/bin/checkov
 
-          # ------------------------------------------
+          # ==========================================
           # VERIFY INSTALLATIONS
-          # ------------------------------------------
+          # ==========================================
 
           java -version
-          node --version
-          npm --version
+          node-20 --version
+          npm-20 --version
           docker --version
           docker compose version
           trivy --version
           gitleaks version
           checkov --version
 
-          # ------------------------------------------
+          # ==========================================
           # GET TEMPORARY GITHUB TOKEN
-          # ------------------------------------------
+          # ==========================================
 
           echo "Retrieving temporary GitHub token..."
 
@@ -347,9 +370,9 @@ jobs:
           export GIT_ASKPASS=/tmp/git-askpass.sh
           export GIT_TERMINAL_PROMPT=0
 
-          # ------------------------------------------
+          # ==========================================
           # CLONE PRIVATE REPOSITORY
-          # ------------------------------------------
+          # ==========================================
 
           echo "Cloning ShopSphere repository..."
 
@@ -364,9 +387,9 @@ jobs:
 
           cd "$WORKDIR/source"
 
-          # ------------------------------------------
+          # ==========================================
           # SONARQUBE HOST CONFIGURATION
-          # ------------------------------------------
+          # ==========================================
 
           echo "Configuring Linux for SonarQube..."
 
@@ -383,9 +406,9 @@ jobs:
           ulimit -n 131072
           ulimit -u 8192
 
-          # ------------------------------------------
+          # ==========================================
           # START SONARQUBE
-          # ------------------------------------------
+          # ==========================================
 
           echo "Starting SonarQube..."
 
@@ -421,9 +444,9 @@ jobs:
             exit 1
           fi
 
-          # ------------------------------------------
+          # ==========================================
           # SONARQUBE ADMIN PASSWORD
-          # ------------------------------------------
+          # ==========================================
 
           SONAR_ADMIN_PASSWORD=$(openssl rand -hex 24)
 
@@ -434,9 +457,9 @@ jobs:
             --data-urlencode "password=${SONAR_ADMIN_PASSWORD}" \
             http://localhost:9000/api/users/change_password
 
-          # ------------------------------------------
+          # ==========================================
           # GENERATE SONARQUBE TOKEN
-          # ------------------------------------------
+          # ==========================================
 
           SONAR_TOKEN=$(curl -fsS \
             -u "admin:${SONAR_ADMIN_PASSWORD}" \
@@ -450,9 +473,9 @@ jobs:
             exit 1
           fi
 
-          # ------------------------------------------
+          # ==========================================
           # APPLICATION TESTS
-          # ------------------------------------------
+          # ==========================================
 
           mkdir -p "$REPORT_DIR/tests"
 
@@ -521,9 +544,9 @@ jobs:
               -print0
           )
 
-          # ------------------------------------------
+          # ==========================================
           # GITLEAKS SECURITY SCAN
-          # ------------------------------------------
+          # ==========================================
 
           echo "Running Gitleaks..."
 
@@ -537,22 +560,27 @@ jobs:
 
           fi
 
-          # ------------------------------------------
+          # ==========================================
           # CHECKOV SECURITY SCAN
-          # ------------------------------------------
+          # ==========================================
 
           echo "Running Checkov..."
 
-          checkov \
+          if ! checkov \
             -d . \
             --framework terraform dockerfile docker_compose \
             --output json \
             --output-file-path "$REPORT_DIR/checkov.json" \
-            --soft-fail
+            --soft-fail; then
 
-          # ------------------------------------------
+            echo "Checkov encountered an execution error."
+            SECURITY_FAILURE=1
+
+          fi
+
+          # ==========================================
           # TRIVY FILESYSTEM SCAN
-          # ------------------------------------------
+          # ==========================================
 
           echo "Running Trivy filesystem scan..."
 
@@ -569,9 +597,9 @@ jobs:
 
           fi
 
-          # ------------------------------------------
+          # ==========================================
           # SONARQUBE CODE ANALYSIS
-          # ------------------------------------------
+          # ==========================================
 
           echo "Running SonarQube analysis..."
 
@@ -585,15 +613,16 @@ jobs:
             -Dsonar.projectKey=ShopSphere \
             -Dsonar.projectName=ShopSphere \
             -Dsonar.sources=. \
-            -Dsonar.exclusions=**/node_modules/**,**/dist/**,**/coverage/**,**/.git/**,**/.scannerwork/**
+            "-Dsonar.exclusions=**/node_modules/**,**/dist/**,**/coverage/**,**/.git/**,**/.scannerwork/**"
 
-          # ------------------------------------------
+          # ==========================================
           # WAIT FOR SONARQUBE ANALYSIS
-          # ------------------------------------------
+          # ==========================================
 
           echo "Waiting for SonarQube analysis..."
 
           TASK_FILE="$WORKDIR/source/.scannerwork/report-task.txt"
+          TASK_STATUS="NOT_FOUND"
 
           if [ -f "$TASK_FILE" ]; then
 
@@ -628,11 +657,16 @@ jobs:
               SECURITY_FAILURE=1
             fi
 
+          else
+
+            echo "SonarQube task report was not generated."
+            SECURITY_FAILURE=1
+
           fi
 
-          # ------------------------------------------
+          # ==========================================
           # EXPORT SONARQUBE REPORTS
-          # ------------------------------------------
+          # ==========================================
 
           curl -fsS \
             -u "${SONAR_TOKEN}:" \
@@ -644,12 +678,21 @@ jobs:
             "http://localhost:9000/api/qualitygates/project_status?projectKey=ShopSphere" \
             > "$REPORT_DIR/sonar-quality-gate.json"
 
+          QUALITY_GATE=$(jq -r '.projectStatus.status // "UNKNOWN"' \
+            "$REPORT_DIR/sonar-quality-gate.json")
+
+          echo "SonarQube Quality Gate: $QUALITY_GATE"
+
+          if [ "$QUALITY_GATE" != "OK" ]; then
+            SECURITY_FAILURE=1
+          fi
+
           unset SONAR_TOKEN
           unset SONAR_ADMIN_PASSWORD
 
-          # ------------------------------------------
+          # ==========================================
           # DOCKER COMPOSE BUILD
-          # ------------------------------------------
+          # ==========================================
 
           echo "Searching for Docker Compose file..."
 
@@ -683,9 +726,9 @@ jobs:
             | sort -u \
             > "$REPORT_DIR/docker-images.txt"
 
-          # ------------------------------------------
+          # ==========================================
           # TRIVY DOCKER IMAGE SCANS
-          # ------------------------------------------
+          # ==========================================
 
           echo "Running Trivy image scans..."
 
@@ -696,6 +739,11 @@ jobs:
             SAFE_NAME=$(echo "$IMAGE" | tr '/:' '__')
 
             echo "Scanning image: $IMAGE"
+
+            if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+              echo "Image is not available locally: $IMAGE"
+              continue
+            fi
 
             if ! trivy image \
               --scanners vuln \
@@ -712,9 +760,9 @@ jobs:
 
           done < "$REPORT_DIR/docker-images.txt"
 
-          # ------------------------------------------
+          # ==========================================
           # SUMMARY
-          # ------------------------------------------
+          # ==========================================
 
           {
             echo "ShopSphere DevSecOps Pipeline"
@@ -723,14 +771,15 @@ jobs:
             echo ""
             echo "Tool versions:"
             java -version 2>&1
-            node --version
-            npm --version
+            node-20 --version
+            npm-20 --version
             docker --version
             trivy --version
             gitleaks version
             checkov --version
             echo ""
-            echo "SonarQube: UP"
+            echo "SonarQube: $SONAR_STATUS"
+            echo "SonarQube Quality Gate: $QUALITY_GATE"
             echo "Application test failure: $TEST_FAILURE"
             echo "Security failure: $SECURITY_FAILURE"
           } > "$REPORT_DIR/summary.txt"
@@ -845,18 +894,28 @@ jobs:
       - name: Download security reports
         if: always()
         run: |
+          set +e
+
           REPORT_PREFIX="shopsphere/reports/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
           mkdir -p reports
 
+          echo "Checking S3 report prefix..."
+
+          aws s3 ls \
+            "s3://${S3_BUCKET}/${REPORT_PREFIX}/" \
+            --recursive
+
+          echo "Downloading reports..."
+
           aws s3 sync \
             "s3://${S3_BUCKET}/${REPORT_PREFIX}/" \
             reports/ \
-            --only-show-errors || true
+            --only-show-errors
 
           echo "Available reports:"
 
-          find reports -type f || true
+          find reports -type f -print
 
       # ================================================
       # 9. UPLOAD GITHUB ARTIFACTS
