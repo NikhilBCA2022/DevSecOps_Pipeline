@@ -1,7 +1,11 @@
-name: ShopSphere - AWS OIDC and SSM Connectivity Test
+name: ShopSphere Ephemeral DevSecOps Pipeline
 
 on:
   workflow_dispatch:
+
+  push:
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -9,160 +13,697 @@ permissions:
 
 env:
   AWS_REGION: ap-south-1
-  EC2_INSTANCE_ID: i-0c55a4726eb67def6
+  LAMBDA_FUNCTION: shopsphere-runner-controller
+  REPOSITORY: NikhilBCA2022/DevSecOps_Pipeline
 
 jobs:
 
-  ssm-connectivity:
-    name: OIDC Authentication and EC2 Connectivity
+  devsecops:
+
+    name: Ephemeral EC2 DevSecOps Execution
+
     runs-on: ubuntu-latest
+
+    timeout-minutes: 120
 
     steps:
 
-      # STEP 1: Diagnose GitHub OIDC claims
-      - name: Diagnose GitHub OIDC Claims
-        shell: bash
-        run: |
-          echo "Requesting GitHub OIDC token..."
+      # --------------------------------------------------
+      # STEP 1: AWS OIDC AUTHENTICATION
+      # --------------------------------------------------
 
-          TOKEN=$(curl -sS \
-            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" \
-            | python3 -c "import json,sys; print(json.load(sys.stdin)['value'])")
+      - name: Configure AWS credentials
 
-          export TOKEN
-
-          echo "Decoding selected OIDC claims..."
-
-          python3 - <<'PY'
-          import os
-          import json
-          import base64
-
-          token = os.environ["TOKEN"]
-
-          payload = token.split(".")[1]
-          payload += "=" * (-len(payload) % 4)
-
-          claims = json.loads(
-              base64.urlsafe_b64decode(payload)
-          )
-
-          required_claims = [
-              "iss",
-              "aud",
-              "sub",
-              "repository",
-              "ref"
-          ]
-
-          for key in required_claims:
-              print(f"{key}: {claims.get(key)}")
-          PY
-
-      # STEP 2: Configure AWS credentials
-      - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
+
         with:
           role-to-assume: arn:aws:iam::113903681860:role/ShopSphere-GitHub-Actions-OIDC-Role
-          aws-region: ap-south-1
-          audience: sts.amazonaws.com
+          aws-region: ${{ env.AWS_REGION }}
 
-      # STEP 3: Verify AWS identity
-      - name: Verify AWS Identity
+      # --------------------------------------------------
+      # STEP 2: VERIFY AWS IDENTITY
+      # --------------------------------------------------
+
+      - name: Verify AWS identity
+
         run: |
-          echo "Checking AWS authentication..."
-
           aws sts get-caller-identity
 
-      # STEP 4: Check EC2 state
-      - name: Check EC2 Instance
+      # --------------------------------------------------
+      # STEP 3: LAUNCH EC2 THROUGH LAMBDA
+      # --------------------------------------------------
+
+      - name: Launch ephemeral EC2
+
+        id: launch
+
         run: |
-          echo "Checking EC2 instance..."
 
-          aws ec2 describe-instances \
-            --instance-ids "$EC2_INSTANCE_ID" \
-            --query "Reservations[0].Instances[0].[InstanceId,State.Name,InstanceType]" \
-            --output table
+          aws lambda invoke \
+            --function-name "$LAMBDA_FUNCTION" \
+            --cli-binary-format raw-in-base64-out \
+            --payload '{"action":"launch"}' \
+            lambda-response.json
 
-      # STEP 5: Check SSM registration
-      - name: Check SSM Online Status
-        run: |
-          echo "Checking SSM registration..."
+          cat lambda-response.json
 
-          aws ssm describe-instance-information \
-            --filters "Key=InstanceIds,Values=$EC2_INSTANCE_ID" \
-            --query "InstanceInformationList[0].[InstanceId,PingStatus,AgentVersion]" \
-            --output table
+          python3 - <<'PY'
 
-      # STEP 6: Send remote command
-      - name: Send SSM Command
-        id: ssm
-        run: |
-          echo "Sending remote command to EC2..."
+          import json
+          import os
+          import sys
 
-          COMMAND_ID=$(aws ssm send-command \
-            --instance-ids "$EC2_INSTANCE_ID" \
-            --document-name "AWS-RunShellScript" \
-            --parameters 'commands=["echo ShopSphere EC2 connection successful","whoami","hostname","cat /etc/os-release"]' \
-            --comment "ShopSphere SSM connectivity test" \
-            --query "Command.CommandId" \
-            --output text)
+          with open("lambda-response.json") as f:
+              response = json.load(f)
 
-          echo "Command ID: $COMMAND_ID"
+          if "FunctionError" in response:
+              print("Lambda execution failed")
+              sys.exit(1)
 
-          echo "command_id=$COMMAND_ID" >> "$GITHUB_OUTPUT"
+          body = response.get("body", response)
 
-      # STEP 7: Wait for command execution
-      - name: Wait for SSM Command
+          if isinstance(body, str):
+              body = json.loads(body)
+
+          instance_id = body.get("instance_id")
+
+          if not instance_id:
+              print("EC2 instance ID not found")
+              sys.exit(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"instance_id={instance_id}\n")
+
+          print("EC2 instance launched:", instance_id)
+
+          PY
+
+      # --------------------------------------------------
+      # STEP 4: WAIT FOR EC2 TO BECOME RUNNING AND SSM ONLINE
+      # --------------------------------------------------
+
+      - name: Wait for EC2 and SSM
+
         env:
-          COMMAND_ID: ${{ steps.ssm.outputs.command_id }}
+          INSTANCE_ID: ${{ steps.launch.outputs.instance_id }}
+
         run: |
-          echo "Waiting for EC2 command execution..."
 
-          for attempt in $(seq 1 30); do
+          echo "Waiting for EC2 instance..."
 
-            STATUS=$(aws ssm get-command-invocation \
-              --command-id "$COMMAND_ID" \
-              --instance-id "$EC2_INSTANCE_ID" \
-              --query "Status" \
-              --output text 2>/dev/null || echo "Pending")
+          aws ec2 wait instance-running \
+            --instance-ids "$INSTANCE_ID"
+
+          echo "Waiting for SSM registration..."
+
+          for attempt in $(seq 1 60); do
+
+            STATUS=$(aws ssm describe-instance-information \
+              --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
+              --query "InstanceInformationList[0].PingStatus" \
+              --output text)
 
             echo "Attempt $attempt: $STATUS"
 
-            if [ "$STATUS" = "Success" ]; then
-              echo "Remote command executed successfully!"
+            if [ "$STATUS" = "Online" ]; then
+              echo "EC2 is online in SSM"
               exit 0
-            fi
-
-            if [[ "$STATUS" == "Failed" || "$STATUS" == "Cancelled" || "$STATUS" == "TimedOut" ]]; then
-              echo "Remote command failed."
-
-              aws ssm get-command-invocation \
-                --command-id "$COMMAND_ID" \
-                --instance-id "$EC2_INSTANCE_ID"
-
-              exit 1
             fi
 
             sleep 10
 
           done
 
-          echo "SSM command execution timed out."
+          echo "EC2 did not become SSM Online"
           exit 1
 
-      # STEP 8: Display EC2 output
-      - name: Display EC2 Command Output
+      # --------------------------------------------------
+      # STEP 5: STORE TEMPORARY GITHUB TOKEN
+      # --------------------------------------------------
+
+      - name: Store temporary repository token
+
         env:
-          COMMAND_ID: ${{ steps.ssm.outputs.command_id }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+
         run: |
-          echo "========== EC2 OUTPUT =========="
+
+          PARAMETER_NAME="/shopsphere/ci/${RUN_ID}-${RUN_ATTEMPT}"
+
+          echo "Creating temporary encrypted parameter..."
+
+          aws ssm put-parameter \
+            --name "$PARAMETER_NAME" \
+            --type SecureString \
+            --value "$GH_TOKEN" \
+            --overwrite
+
+          echo "parameter_name=$PARAMETER_NAME" >> "$GITHUB_ENV"
+
+          echo "Temporary repository token stored securely."
+
+      # --------------------------------------------------
+      # STEP 6: CREATE REMOTE EC2 EXECUTION SCRIPT
+      # --------------------------------------------------
+
+      - name: Prepare remote execution script
+
+        run: |
+
+          cat > remote-pipeline.sh <<'REMOTE_SCRIPT'
+          #!/bin/bash
+
+          set -Eeuo pipefail
+
+          export AWS_DEFAULT_REGION=ap-south-1
+
+          WORKDIR="/opt/shopsphere"
+          REPORT_DIR="/opt/shopsphere-reports"
+
+          mkdir -p "$WORKDIR" "$REPORT_DIR"
+
+          cd "$WORKDIR"
+
+          echo "======================================"
+          echo "ShopSphere EC2 DevSecOps Pipeline"
+          echo "======================================"
+
+          # ------------------------------------------
+          # INSTALL SYSTEM DEPENDENCIES
+          # ------------------------------------------
+
+          echo "Installing system packages..."
+
+          dnf update -y
+
+          dnf install -y \
+            java-21-amazon-corretto-devel \
+            docker \
+            git \
+            curl \
+            wget \
+            unzip \
+            tar \
+            gzip \
+            jq \
+            python3 \
+            python3-pip \
+            nodejs \
+            npm
+
+          # ------------------------------------------
+          # START DOCKER
+          # ------------------------------------------
+
+          systemctl enable docker
+          systemctl start docker
+
+          docker version
+          docker compose version
+
+          # ------------------------------------------
+          # INSTALL TRIVY
+          # ------------------------------------------
+
+          cat > /etc/yum.repos.d/trivy.repo <<'EOF'
+          [trivy]
+          name=Trivy repository
+          baseurl=https://aquasecurity.github.io/trivy-repo/rpm/releases/$basearch/
+          gpgcheck=1
+          enabled=1
+          gpgkey=https://aquasecurity.github.io/trivy-repo/rpm/public.key
+          EOF
+
+          dnf install -y trivy
+
+          # ------------------------------------------
+          # INSTALL GITLEAKS
+          # ------------------------------------------
+
+          GITLEAKS_VERSION=$(curl -fsSL \
+            https://api.github.com/repos/gitleaks/gitleaks/releases/latest \
+            | jq -r '.tag_name' | sed 's/^v//')
+
+          curl -fsSL \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            -o /tmp/gitleaks.tar.gz
+
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+
+          install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+
+          # ------------------------------------------
+          # INSTALL CHECKOV
+          # ------------------------------------------
+
+          python3 -m venv /opt/checkov-venv
+
+          /opt/checkov-venv/bin/pip install --upgrade pip
+
+          /opt/checkov-venv/bin/pip install checkov
+
+          ln -sf /opt/checkov-venv/bin/checkov /usr/local/bin/checkov
+
+          # ------------------------------------------
+          # VERIFY TOOLS
+          # ------------------------------------------
+
+          echo "Installed tool versions:"
+
+          java -version
+          node --version
+          npm --version
+          docker --version
+          trivy --version
+          gitleaks version
+          checkov --version
+
+          # ------------------------------------------
+          # RETRIEVE TEMPORARY GITHUB TOKEN
+          # ------------------------------------------
+
+          PARAMETER_NAME="__PARAMETER_NAME__"
+
+          GH_TOKEN=$(aws ssm get-parameter \
+            --name "$PARAMETER_NAME" \
+            --with-decryption \
+            --query "Parameter.Value" \
+            --output text)
+
+          # Use Git's askpass mechanism.
+          # The token is not embedded in the clone URL.
+
+          cat > /tmp/git-askpass.sh <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) echo "x-access-token" ;;
+            *Password*) echo "$GH_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          EOF
+
+          chmod 700 /tmp/git-askpass.sh
+
+          export GIT_ASKPASS=/tmp/git-askpass.sh
+          export GIT_TERMINAL_PROMPT=0
+
+          echo "Cloning ShopSphere repository..."
+
+          git clone \
+            "https://github.com/NikhilBCA2022/DevSecOps_Pipeline.git" \
+            source
+
+          unset GH_TOKEN
+          rm -f /tmp/git-askpass.sh
+
+          cd "$WORKDIR/source"
+
+          # ------------------------------------------
+          # SONARQUBE SYSTEM CONFIGURATION
+          # ------------------------------------------
+
+          sysctl -w vm.max_map_count=524288
+
+          sysctl -w fs.file-max=131072
+
+          mkdir -p /etc/sysctl.d
+
+          cat > /etc/sysctl.d/99-sonarqube.conf <<'EOF'
+          vm.max_map_count=524288
+          fs.file-max=131072
+          EOF
+
+          # ------------------------------------------
+          # START SONARQUBE
+          # ------------------------------------------
+
+          echo "Starting SonarQube..."
+
+          docker run -d \
+            --name shopsphere-sonarqube \
+            --restart unless-stopped \
+            -p 9000:9000 \
+            sonarqube:community
+
+          # Wait for SonarQube readiness.
+
+          for attempt in $(seq 1 60); do
+
+            STATUS=$(curl -s \
+              http://localhost:9000/api/system/status \
+              | jq -r '.status // empty')
+
+            echo "SonarQube status: $STATUS"
+
+            if [ "$STATUS" = "UP" ]; then
+              break
+            fi
+
+            sleep 10
+
+          done
+
+          if [ "$STATUS" != "UP" ]; then
+            echo "SonarQube failed to start"
+            docker logs shopsphere-sonarqube
+            exit 1
+          fi
+
+          # ------------------------------------------
+          # CREATE SONARQUBE TOKEN
+          # ------------------------------------------
+
+          SONAR_ADMIN_PASSWORD=$(openssl rand -hex 24)
+
+          curl -fsS -u admin:admin \
+            -X POST \
+            --data-urlencode "login=admin" \
+            --data-urlencode "previousPassword=admin" \
+            --data-urlencode "password=${SONAR_ADMIN_PASSWORD}" \
+            http://localhost:9000/api/users/change_password
+
+          SONAR_TOKEN=$(curl -fsS \
+            -u "admin:${SONAR_ADMIN_PASSWORD}" \
+            -X POST \
+            --data-urlencode "name=shopsphere-ci" \
+            http://localhost:9000/api/user_tokens/generate \
+            | jq -r '.token')
+
+          if [ -z "$SONAR_TOKEN" ] || [ "$SONAR_TOKEN" = "null" ]; then
+            echo "SonarQube token generation failed"
+            exit 1
+          fi
+
+          # ------------------------------------------
+          # RUN APPLICATION TESTS
+          # ------------------------------------------
+
+          echo "Executing application tests..."
+
+          mkdir -p "$REPORT_DIR/tests"
+
+          find . \
+            -name package.json \
+            -not -path "*/node_modules/*" \
+            -print0 |
+          while IFS= read -r -d '' PACKAGE; do
+
+            DIR=$(dirname "$PACKAGE")
+
+            echo "Checking project: $DIR"
+
+            cd "$DIR"
+
+            if [ ! -d node_modules ]; then
+              npm ci
+            fi
+
+            HAS_TEST=$(node -e "
+              const p=require('./package.json');
+              process.stdout.write(p.scripts && p.scripts.test ? 'yes' : 'no');
+            ")
+
+            if [ "$HAS_TEST" = "yes" ]; then
+
+              echo "Running tests in $DIR"
+
+              npm test -- --run 2>&1 \
+                | tee "$REPORT_DIR/tests/$(echo "$DIR" | tr '/' '_').log"
+
+            else
+
+              echo "No test script found in $DIR"
+
+            fi
+
+            cd "$WORKDIR/source"
+
+          done
+
+          # ------------------------------------------
+          # GITLEAKS SECRET SCAN
+          # ------------------------------------------
+
+          echo "Running Gitleaks..."
+
+          gitleaks detect \
+            --source . \
+            --report-format json \
+            --report-path "$REPORT_DIR/gitleaks.json" \
+            --exit-code 1
+
+          # ------------------------------------------
+          # CHECKOV MISCONFIGURATION SCAN
+          # ------------------------------------------
+
+          echo "Running Checkov..."
+
+          checkov \
+            -d . \
+            --framework dockerfile,docker_compose \
+            --output json \
+            --output-file-path "$REPORT_DIR/checkov.json" \
+            --soft-fail
+
+          # ------------------------------------------
+          # TRIVY FILESYSTEM SCAN
+          # ------------------------------------------
+
+          echo "Running Trivy filesystem scan..."
+
+          trivy fs \
+            --scanners vuln,misconfig,secret \
+            --format json \
+            --output "$REPORT_DIR/trivy-fs.json" \
+            .
+
+          # ------------------------------------------
+          # SONARQUBE ANALYSIS
+          # ------------------------------------------
+
+          echo "Running SonarQube analysis..."
+
+          docker run --rm \
+            --network host \
+            -e SONAR_HOST_URL=http://localhost:9000 \
+            -e SONAR_TOKEN="$SONAR_TOKEN" \
+            -v "$PWD:/usr/src" \
+            sonarsource/sonar-scanner-cli:latest \
+            -Dsonar.projectKey=ShopSphere \
+            -Dsonar.projectName=ShopSphere \
+            -Dsonar.sources=. \
+            -Dsonar.exclusions=**/node_modules/**,**/dist/**,**/coverage/**
+
+          unset SONAR_TOKEN
+          unset SONAR_ADMIN_PASSWORD
+
+          # ------------------------------------------
+          # BUILD DOCKER IMAGES
+          # ------------------------------------------
+
+          echo "Building Docker images..."
+
+          if [ -f docker-compose.yml ] || [ -f compose.yaml ] || [ -f compose.yml ]; then
+
+            docker compose build
+
+            docker compose config --images \
+              | sort -u \
+              > "$REPORT_DIR/docker-images.txt"
+
+          else
+
+            echo "No Compose file found. Skipping Compose build."
+
+          fi
+
+          # ------------------------------------------
+          # TRIVY DOCKER IMAGE SCANS
+          # ------------------------------------------
+
+          if [ -s "$REPORT_DIR/docker-images.txt" ]; then
+
+            while IFS= read -r IMAGE; do
+
+              [ -z "$IMAGE" ] && continue
+
+              SAFE_NAME=$(echo "$IMAGE" | tr '/:' '__')
+
+              echo "Scanning image: $IMAGE"
+
+              trivy image \
+                --format json \
+                --output "$REPORT_DIR/trivy-image-${SAFE_NAME}.json" \
+                "$IMAGE"
+
+            done < "$REPORT_DIR/docker-images.txt"
+
+          fi
+
+          # ------------------------------------------
+          # CREATE SUMMARY
+          # ------------------------------------------
+
+          {
+            echo "ShopSphere DevSecOps Execution"
+            echo "=============================="
+            echo "Java: $(java -version 2>&1 | head -n 1)"
+            echo "Node: $(node --version)"
+            echo "Docker: $(docker --version)"
+            echo "Trivy: $(trivy --version | head -n 1)"
+            echo "Gitleaks: $(gitleaks version)"
+            echo "Checkov: $(checkov --version)"
+            echo "SonarQube: $(curl -s http://localhost:9000/api/system/status | jq -r '.version // "unknown"')"
+            echo "Execution completed."
+          } > "$REPORT_DIR/summary.txt"
+
+          echo "DevSecOps execution completed."
+
+          REMOTE_SCRIPT
+
+          sed -i "s|__PARAMETER_NAME__|${parameter_name}|g" remote-pipeline.sh
+
+      # --------------------------------------------------
+      # STEP 7: EXECUTE PIPELINE ON EC2 USING SSM
+      # --------------------------------------------------
+
+      - name: Execute DevSecOps pipeline on EC2
+
+        env:
+          INSTANCE_ID: ${{ steps.launch.outputs.instance_id }}
+
+        run: |
+
+          echo "Sending DevSecOps script to EC2..."
+
+          jq -n \
+            --rawfile script remote-pipeline.sh \
+            '{commands: [$script]}' \
+            > ssm-parameters.json
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "ShopSphere DevSecOps Pipeline" \
+            --parameters file://ssm-parameters.json \
+            --timeout-seconds 3600 \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM Command ID: $COMMAND_ID"
+
+          echo "command_id=$COMMAND_ID" >> "$GITHUB_ENV"
+
+          for attempt in $(seq 1 360); do
+
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$INSTANCE_ID" \
+              --query "Status" \
+              --output text 2>/dev/null || echo "Pending")
+
+            echo "Execution status: $STATUS"
+
+            case "$STATUS" in
+
+              Success)
+                echo "Remote pipeline succeeded"
+                break
+                ;;
+
+              Failed|Cancelled|TimedOut)
+                echo "Remote pipeline failed"
+                break
+                ;;
+
+            esac
+
+            sleep 10
+
+          done
 
           aws ssm get-command-invocation \
             --command-id "$COMMAND_ID" \
-            --instance-id "$EC2_INSTANCE_ID" \
+            --instance-id "$INSTANCE_ID" \
             --query "StandardOutputContent" \
-            --output text
+            --output text > remote-output.log
 
-          echo "================================"
+          aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$INSTANCE_ID" \
+            --query "StandardErrorContent" \
+            --output text > remote-error.log
+
+          cat remote-output.log
+          cat remote-error.log
+
+          if [ "$STATUS" != "Success" ]; then
+            exit 1
+          fi
+
+      # --------------------------------------------------
+      # STEP 8: CLEANUP - ALWAYS EXECUTES
+      # --------------------------------------------------
+
+      - name: Terminate EC2 and remove temporary credentials
+
+        if: always()
+
+        env:
+          INSTANCE_ID: ${{ steps.launch.outputs.instance_id }}
+
+        run: |
+
+          echo "Starting cleanup..."
+
+          # Remove temporary GitHub token from Parameter Store.
+
+          if [ -n "${parameter_name:-}" ]; then
+
+            aws ssm delete-parameter \
+              --name "$parameter_name" || true
+
+          fi
+
+          # Terminate the temporary EC2 instance.
+
+          if [ -n "$INSTANCE_ID" ]; then
+
+            echo "Terminating EC2: $INSTANCE_ID"
+
+            aws ec2 terminate-instances \
+              --instance-ids "$INSTANCE_ID" || true
+
+            aws ec2 wait instance-terminated \
+              --instance-ids "$INSTANCE_ID" || true
+
+            echo "EC2 termination requested."
+
+          else
+
+            echo "No EC2 instance ID available."
+
+          fi
+
+          echo "Cleanup completed."
+
+      # --------------------------------------------------
+      # STEP 9: UPLOAD AVAILABLE LOGS
+      # --------------------------------------------------
+
+      - name: Upload orchestration logs
+
+        if: always()
+
+        uses: actions/upload-artifact@v4
+
+        with:
+          name: shopsphere-devsecops-orchestration-logs
+          path: |
+            remote-output.log
+            remote-error.log
+            lambda-response.json
+          if-no-files-found: ignore
+          retention-days: 7
